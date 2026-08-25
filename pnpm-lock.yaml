@@ -87,6 +87,18 @@ importers:
         specifier: ^3.24.0
         version: 3.25.76
 
+  services/ttl:
+    dependencies:
+      '@elixir/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@stellar/stellar-sdk':
+        specifier: ^17.0.0
+        version: 17.0.0
+      zod:
+        specifier: ^3.24.0
+        version: 3.25.76
+
 packages:
 
   '@esbuild/aix-ppc64@0.21.5':
