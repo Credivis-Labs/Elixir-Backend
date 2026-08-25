@@ -3,6 +3,13 @@ import { StrKey } from "@stellar/stellar-sdk";
 
 export type Network = "testnet" | "public";
 
+/**
+ * OZ's `MAX_SIGNERS` for a single context rule (stellar-accounts
+ * smart_account::MAX_SIGNERS). A configuration above this is rejected by the
+ * contract, so refuse it here rather than let it collect signatures first.
+ */
+export const MAX_SIGNERS = 15;
+
 export interface SignerEntry {
   signer: string;
   roles: number;
@@ -29,7 +36,8 @@ export class AccountError extends Error {
       | "already_exists"
       | "unsatisfiable_threshold"
       | "duplicate_signer"
-      | "invalid_signer",
+      | "invalid_signer"
+      | "too_many_signers",
     message: string,
     public readonly status = 400,
   ) {
@@ -123,8 +131,10 @@ export class AccountService {
 }
 
 /**
- * Mirrors the contract's own guard (`Error::UnsatisfiableThreshold`): refuse any
- * configuration the chain would refuse, before it can be stored or proposed.
+ * Mirrors the contract's own guards: refuse any configuration the chain would
+ * refuse, before it can be stored or proposed.
+ *
+ * Covers `Error::UnsatisfiableThreshold` and OZ's `TooManySigners` (#3010).
  */
 export function assertSatisfiable(threshold: number, signers: readonly SignerEntry[]): void {
   const seen = new Set<string>();
@@ -137,11 +147,42 @@ export function assertSatisfiable(threshold: number, signers: readonly SignerEnt
     }
     seen.add(s.signer);
   }
+  if (signers.length > MAX_SIGNERS) {
+    throw new AccountError(
+      "too_many_signers",
+      `${signers.length} signers exceeds the contract limit of ${MAX_SIGNERS}.`,
+    );
+  }
   if (threshold === 0 || threshold > signers.length) {
     throw new AccountError(
       "unsatisfiable_threshold",
       `Threshold ${threshold} is unsatisfiable with ${signers.length} signer(s). ` +
         "The account would be permanently unable to authorize anything.",
+    );
+  }
+}
+
+/**
+ * Reject a change the contract could not apply in one call, even though both the
+ * current and the next set are individually within `MAX_SIGNERS`.
+ *
+ * `apply_signers` adds the incoming signers before removing the departing ones,
+ * and OZ validates the rule after that append. The transient peak is therefore
+ * the union of the two sets. A full 15-signer rule cannot swap a signer in one
+ * call: remove first, then add.
+ */
+export function assertApplicable(
+  current: readonly SignerEntry[],
+  next: readonly SignerEntry[],
+): void {
+  const union = new Set(current.map((s) => s.signer));
+  for (const s of next) union.add(s.signer);
+  if (union.size > MAX_SIGNERS) {
+    throw new AccountError(
+      "too_many_signers",
+      `Applying this change would hold ${union.size} signers at once, above the ` +
+        `contract limit of ${MAX_SIGNERS}. Signers are added before the departing ` +
+        "ones are removed, so remove signers in a separate change first.",
     );
   }
 }

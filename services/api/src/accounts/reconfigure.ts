@@ -1,5 +1,11 @@
 import type { Intent } from "@elixir/core";
-import { assertSatisfiable, AccountError, type Network, type SignerEntry } from "./service.js";
+import {
+  assertApplicable,
+  assertSatisfiable,
+  AccountError,
+  type Network,
+  type SignerEntry,
+} from "./service.js";
 
 /**
  * Rule id for the config-scoped context rule the contract authorizes
@@ -61,19 +67,20 @@ export function applyChange(
   }
 
   assertSatisfiable(threshold, signers);
+  assertApplicable(current, signers);
   return { signers, threshold };
 }
 
 /**
  * Encode the resolved configuration as a call to `elixir_account::reconfigure`.
  *
- * The contract signature is `reconfigure(rule_id, signer_count, threshold)` — a
- * count, not a list, because `apply_signers` is still commented out pending
- * Elixir-Contracts#7. The resolved set therefore rides along in `signers` so the
- * indexer can reconcile `account_signers` when the Reconfigured event lands, and
- * so a client can show who the change actually affects. When #7 ships and the
- * contract takes the set directly, this argument becomes the on-chain one and
- * nothing above this function has to change.
+ * The contract signature is `reconfigure(rule_id: u32, signers: Vec<Signer>,
+ * threshold: u32)` — the signer set itself, not a count. OZ models a signer as
+ * an enum: `Delegated(Address)` for a key the host verifies natively, and
+ * `External(Address, Bytes)` for one checked by a verifier contract. Only
+ * `Delegated` is emitted here because that is the only kind this service stores;
+ * passkey signers arrive as `External` and need `SignerEntry` to carry the
+ * verifier and key data before they can be encoded.
  */
 export function buildReconfigureIntent(
   account: string,
@@ -86,9 +93,12 @@ export function buildReconfigureIntent(
     method: "reconfigure",
     args: [
       { name: "rule_id", type: "u32", value: CONFIG_RULE_ID },
-      { name: "signer_count", type: "u32", value: next.signers.length },
+      {
+        name: "signers",
+        type: "vec<smart_account::Signer>",
+        value: next.signers.map((s) => ({ kind: "Delegated", address: s.signer })),
+      },
       { name: "threshold", type: "u32", value: next.threshold },
-      { name: "signers", type: "off_chain:signer_set", value: next.signers },
     ],
   };
 }

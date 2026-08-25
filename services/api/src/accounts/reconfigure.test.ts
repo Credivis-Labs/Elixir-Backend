@@ -1,6 +1,6 @@
 import { Keypair } from "@stellar/stellar-sdk";
 import { describe, expect, it } from "vitest";
-import { AccountError } from "./service.js";
+import { assertApplicable, AccountError } from "./service.js";
 import { applyChange, buildReconfigureIntent, describeChange } from "./reconfigure.js";
 
 const alice = Keypair.random().publicKey();
@@ -96,25 +96,28 @@ describe("reconfigure intent", () => {
     expect(intent.chain).toEqual({ kind: "stellar", network: "testnet" });
   });
 
-  it("passes signer_count and threshold as the contract expects", () => {
+  it("passes the signer set and threshold as the contract expects", () => {
     const next = applyChange(current, 2, { kind: "add_signer", signer: dave, roles: 7 });
     const intent = buildReconfigureIntent(account, "testnet", next);
     const arg = (name: string) => intent.args.find((a) => a.name === name);
-    expect(arg("signer_count")).toMatchObject({ type: "u32", value: 4 });
-    expect(arg("threshold")).toMatchObject({ type: "u32", value: 2 });
     expect(arg("rule_id")).toMatchObject({ type: "u32" });
+    expect(arg("threshold")).toMatchObject({ type: "u32", value: 2 });
+    expect(arg("signers")?.value).toHaveLength(4);
+    expect(arg("signer_count")).toBeUndefined();
   });
 
   /**
-   * The contract takes a count, not a list (Elixir-Contracts#7 — apply_signers is
-   * still commented out). The resulting set has to travel with the proposal or the
-   * indexer has nothing to reconcile against when the event lands.
+   * The contract takes `Vec<Signer>`, and OZ models a signer as an enum rather
+   * than a bare address. Every entry this service stores is a G-address the host
+   * verifies natively, which is the `Delegated` variant.
    */
-  it("carries the resolved signer set so the change is reconstructible off chain", () => {
+  it("encodes each signer as an OZ Delegated variant", () => {
     const next = applyChange(current, 2, { kind: "add_signer", signer: dave, roles: 7 });
     const intent = buildReconfigureIntent(account, "testnet", next);
     const signers = intent.args.find((a) => a.name === "signers");
-    expect(signers?.value).toEqual(next.signers);
+    expect(signers?.value).toEqual(
+      next.signers.map((s) => ({ kind: "Delegated", address: s.signer })),
+    );
   });
 });
 
@@ -129,5 +132,66 @@ describe("change descriptions", () => {
     expect(describeChange({ kind: "remove_signer", signer: carol }, 3, 2)).toMatch(
       /threshold from 3 to 2/i,
     );
+  });
+
+  describe("the encoded contract call", () => {
+    const intent = buildReconfigureIntent("CACCOUNT", "testnet", {
+      signers: [
+        { signer: alice, roles: 7 },
+        { signer: bob, roles: 7 },
+      ],
+      threshold: 2,
+    });
+
+    it("matches elixir_account::reconfigure(rule_id, signers, threshold)", () => {
+      expect(intent.method).toBe("reconfigure");
+      expect(intent.args.map((a) => a.name)).toEqual(["rule_id", "signers", "threshold"]);
+    });
+
+    it("sends the signer set itself, not a count", () => {
+      const signers = intent.args.find((a) => a.name === "signers")!;
+      expect(signers.type).toMatch(/^vec</);
+      expect(signers.value).toEqual([
+        { kind: "Delegated", address: alice },
+        { kind: "Delegated", address: bob },
+      ]);
+    });
+
+    it("carries no argument the contract does not take", () => {
+      expect(intent.args.find((a) => a.name === "signer_count")).toBeUndefined();
+      expect(intent.args.every((a) => !a.type.startsWith("off_chain:"))).toBe(true);
+    });
+  });
+
+  describe("the signer cap", () => {
+    const many = (n: number) =>
+      Array.from({ length: n }, () => ({ signer: Keypair.random().publicKey(), roles: 7 }));
+
+    it("refuses a set above MAX_SIGNERS", () => {
+      expect(() =>
+        applyChange(many(15), 8, { kind: "add_signer", signer: dave, roles: 7 }),
+      ).toThrow(AccountError);
+    });
+
+    it("guards the transient peak, which the current change kinds cannot reach", () => {
+      // add/remove/set_threshold each move the set by at most one signer, so the
+      // union of old and new never exceeds the resulting size and assertSatisfiable
+      // rejects first. assertApplicable is the guard for a wholesale replacement —
+      // it is asserted directly so it stays correct before such a change kind exists.
+      const fifteen = many(15);
+      const replacement = many(15);
+      expect(() => assertApplicable(fifteen, replacement)).toThrow(/added before/i);
+      expect(() => assertApplicable(fifteen, fifteen)).not.toThrow();
+      expect(() => assertApplicable(fifteen, fifteen.slice(0, 14))).not.toThrow();
+    });
+
+    it("allows shrinking a full set, which is the first half of a swap", () => {
+      const fifteen = many(15);
+      const next = applyChange(fifteen, 8, {
+        kind: "remove_signer",
+        signer: fifteen[14]!.signer,
+      });
+      expect(next.signers).toHaveLength(14);
+    });
   });
 });

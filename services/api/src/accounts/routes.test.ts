@@ -125,10 +125,11 @@ describe.skipIf(!sql)("account and signer routes", () => {
     it("encodes the resolved configuration in the intent", async () => {
       const res = await call(alice, "GET", `/proposals/${proposalId}`);
       const args = res.json().intent.args as { name: string; value: unknown }[];
-      expect(args.find((a) => a.name === "signer_count")?.value).toBe(4);
       expect(args.find((a) => a.name === "threshold")?.value).toBe(2);
-      const set = args.find((a) => a.name === "signers")?.value as { signer: string }[];
-      expect(set.map((s) => s.signer)).toContain(dave.publicKey());
+      expect(args.find((a) => a.name === "signer_count")).toBeUndefined();
+      const set = args.find((a) => a.name === "signers")?.value as { address: string }[];
+      expect(set).toHaveLength(4);
+      expect(set.map((s) => s.address)).toContain(dave.publicKey());
     });
 
     it("does not add the signer before the threshold is met", async () => {
