@@ -14,11 +14,21 @@ export interface TtlWorkerOptions {
   network: "testnet" | "public";
   config?: TtlConfig;
   logger?: Logger;
+  /**
+   * Whether the worker may submit extend/restore transactions. Off by default:
+   * submitting spends real money, so it is an explicit opt-in rather than
+   * something a fresh deployment starts doing on its own. When off the worker
+   * still checks, records, and alerts — the part that prevents surprise
+   * archival — and reports what it would have submitted via `skipped`.
+   */
+  topUpEnabled?: boolean;
 }
 
 export interface SweepReport {
   checked: number;
   toppedUp: number;
+  /** Submissions declined because top-up is disabled. */
+  skipped: number;
   restored: number;
   archived: number;
   failed: number;
@@ -35,6 +45,7 @@ export interface SweepReport {
  */
 export class TtlWorker {
   private readonly cfg: TtlConfig;
+  private readonly topUpEnabled: boolean;
 
   constructor(
     private readonly sql: Sql,
@@ -43,12 +54,14 @@ export class TtlWorker {
     private readonly opts: TtlWorkerOptions,
   ) {
     this.cfg = opts.config ?? defaultTtlConfig;
+    this.topUpEnabled = opts.topUpEnabled ?? false;
   }
 
   async runOnce(): Promise<SweepReport> {
     const report: SweepReport = {
       checked: 0,
       toppedUp: 0,
+      skipped: 0,
       restored: 0,
       archived: 0,
       failed: 0,
@@ -86,7 +99,15 @@ export class TtlWorker {
       // Temporary entries are deleted, not archived: no restore can bring one
       // back, so alerting is the only correct action.
       if (entry.entryKind !== "temporary") {
-        if (await this.restore(entry, report)) report.restored++;
+        if (!this.topUpEnabled) {
+          report.skipped++;
+          this.opts.logger?.warn(
+            { contract: entry.contract, entryKind: entry.entryKind },
+            "archived entry needs restore but top-up is disabled",
+          );
+        } else if (await this.restore(entry, report)) {
+          report.restored++;
+        }
       }
       return;
     }
@@ -105,8 +126,16 @@ export class TtlWorker {
 
     if (needsTopUp({ entryKind: entry.entryKind, ledgersLeft }, this.cfg)) {
       const extendTo = targetExtension(ledgersLeft, this.cfg);
-      if (extendTo > 0 && (await this.extend(entry, ledgersLeft, extendTo, report))) {
-        report.toppedUp++;
+      if (extendTo > 0) {
+        if (!this.topUpEnabled) {
+          report.skipped++;
+          this.opts.logger?.warn(
+            { contract: entry.contract, entryKind: entry.entryKind, ledgersLeft, extendTo },
+            "entry needs top-up but top-up is disabled",
+          );
+        } else if (await this.extend(entry, ledgersLeft, extendTo, report)) {
+          report.toppedUp++;
+        }
       }
     }
   }

@@ -66,10 +66,13 @@ describe.skipIf(!sql)("TTL worker", () => {
     await sql!.end();
   });
 
-  const worker = (chain: ReturnType<typeof fakeChain>) =>
+  // Existing behavioural tests cover the submitting path, so they opt in
+  // explicitly. `topUpEnabled` defaults to false — see the gate tests below.
+  const worker = (chain: ReturnType<typeof fakeChain>, topUpEnabled = true) =>
     new TtlWorker(sql!, chain.reader, chain.submitter, {
       network: "testnet",
       config: defaultTtlConfig,
+      topUpEnabled,
     });
 
   it("records headroom for every managed account", async () => {
@@ -214,5 +217,64 @@ describe.skipIf(!sql)("TTL worker", () => {
     await w.runOnce();
     const spend = await w.rentSpend(ACCOUNT);
     expect(spend).toBe(1234n);
+  });
+
+  describe("the top-up gate", () => {
+    it("submits nothing when top-up is disabled, but still records and alerts", async () => {
+      const chain = fakeChain({
+        ledger: 1000,
+        entries: { [ACCOUNT]: { liveUntil: 1000 + 3 * DAY_IN_LEDGERS } },
+      });
+      const report = await worker(chain, false).runOnce();
+
+      expect(chain.submitted).toHaveLength(0);
+      expect(report.toppedUp).toBe(0);
+      expect(report.skipped).toBe(1);
+      expect(report.alerts).toBe(1);
+
+      // Monitoring is the part that must keep working while submission is off.
+      const [watch] = await sql!`
+        select live_until_ledger from ttl_watch where contract = ${ACCOUNT}`;
+      expect(watch).toBeDefined();
+      const [alert] = await sql!`
+        select severity from ttl_alerts where contract = ${ACCOUNT} and resolved_at is null`;
+      expect(alert!.severity).toBe("critical");
+
+      // Nothing may be recorded as an operation that was never attempted.
+      const ops = await sql!`select 1 from ttl_operations where contract = ${ACCOUNT}`;
+      expect(ops).toHaveLength(0);
+    });
+
+    it("does not restore an archived entry when top-up is disabled", async () => {
+      const chain = fakeChain({
+        ledger: 5000,
+        entries: { [ACCOUNT]: { liveUntil: 4000 } },
+      });
+      const report = await worker(chain, false).runOnce();
+
+      expect(chain.submitted).toHaveLength(0);
+      expect(report.restored).toBe(0);
+      expect(report.skipped).toBe(1);
+      expect(report.archived).toBe(1);
+
+      const [alert] = await sql!`
+        select severity from ttl_alerts where contract = ${ACCOUNT} and resolved_at is null`;
+      expect(alert!.severity).toBe("archived");
+    });
+
+    it("defaults to disabled when the option is omitted", async () => {
+      const chain = fakeChain({
+        ledger: 1000,
+        entries: { [ACCOUNT]: { liveUntil: 1000 + 3 * DAY_IN_LEDGERS } },
+      });
+      const bare = new TtlWorker(sql!, chain.reader, chain.submitter, {
+        network: "testnet",
+        config: defaultTtlConfig,
+      });
+      const report = await bare.runOnce();
+
+      expect(chain.submitted).toHaveLength(0);
+      expect(report.skipped).toBe(1);
+    });
   });
 });

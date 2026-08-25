@@ -45,6 +45,7 @@ const submitter = {
 const worker = new TtlWorker(sql, rpcTtlReader(config.SOROBAN_RPC_URL), submitter, {
   network: config.STELLAR_NETWORK,
   logger: log,
+  topUpEnabled: config.TTL_TOPUP_ENABLED,
   config: {
     ...defaultTtlConfig,
     topUpBelow: config.TTL_TOPUP_BELOW_LEDGERS,
@@ -59,7 +60,7 @@ async function loop() {
   while (running) {
     try {
       const r = await worker.runOnce();
-      if (r.alerts || r.toppedUp || r.archived || r.failed) log.info(r, "ttl sweep");
+      if (r.alerts || r.toppedUp || r.archived || r.failed || r.skipped) log.info(r, "ttl sweep");
       if (r.archived) log.error({ archived: r.archived }, "accounts are archived");
     } catch (err) {
       log.error(err, "ttl sweep failed");
